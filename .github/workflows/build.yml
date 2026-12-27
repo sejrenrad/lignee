@@ -104,7 +104,7 @@ jobs:
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           V="v$(node -p "require('./package.json').version")"
-          if gh release view "$V" > /dev/null 2>&1; then echo "::notice::$V is already released. "; exit 0; fi
+          if gh release view "$V" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then echo "::notice::$V is already released."; exit 0; fi
           cd files && sha256sum Lignee-* | tee SHA256SUMS.txt
           gh release create "$V" Lignee-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Lignée ${V#v}" --notes "**Windows**: \`Lignee-Windows-installation.exe\` (or \`Lignee-Windows-portable.exe\`, nothing to install). **Mac**: \`Lignee-macOS-arm64.dmg\` (2020 and later, Apple chip) or \`Lignee-macOS-x64.dmg\` (Intel). **Linux**: \`Lignee-Linux-amd64.deb\` or \`Lignee-Linux-x86_64.AppImage\`.
 
