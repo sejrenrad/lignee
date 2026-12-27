@@ -1,0 +1,127 @@
+# This repository holds the website, the installers and the documentation of Lignée. Its code is private: this workflow reads
+# it at the commit it is given, runs the whole test suite, builds the installers for Windows, macOS and Linux, releases them
+# when the version number is new, and puts the website and the browser demo online with fresh screenshots.
+name: Build
+on:
+  workflow_dispatch:
+    inputs:
+      commit: { description: "Commit of the code to publish", required: true }
+permissions: { contents: read }
+concurrency: { group: build }
+
+jobs:
+  test:
+    name: Tests (${{ matrix.part }}/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: { part: [1, 2, 3, 4, 5, 6] }
+    steps:
+      - uses: actions/checkout@v7
+        with: { repository: "${{ vars.SOURCE }}", ref: "${{ inputs.commit }}", ssh-key: "${{ secrets.SOURCE_KEY }}", persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - if: matrix.part == 1
+        run: npm run typecheck
+      - run: npx vitest run --maxWorkers=2 --testTimeout=60000 --shard=${{ matrix.part }}/6
+
+  installers:
+    name: Installers (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Windows, runner: windows-latest, script: "dist:win" }
+          - { system: macOS, runner: macos-latest, script: "dist:mac:unsigned" }
+          - { system: Linux, runner: ubuntu-latest, script: "dist:linux" }
+    steps:
+      - uses: actions/checkout@v7
+        with: { repository: "${{ vars.SOURCE }}", ref: "${{ inputs.commit }}", ssh-key: "${{ secrets.SOURCE_KEY }}", persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run ${{ matrix.script }}
+        env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" }
+      - name: Start the packaged application
+        if: matrix.system != 'Linux'
+        run: node scripts/smoke-start.mjs
+      - name: Use the AppImage (open the sample, open a file, save it, quit)
+        if: matrix.system == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool > /dev/null
+          npm run smoke:appimage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-${{ matrix.system }}
+          if-no-files-found: error
+          path: |
+            release/Lignee-*.exe
+            release/Lignee-*.dmg
+            release/Lignee-*.deb
+            release/Lignee-*.AppImage
+
+  site:
+    name: Website and screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with: { repository: "${{ vars.SOURCE }}", ref: "${{ inputs.commit }}", ssh-key: "${{ secrets.SOURCE_KEY }}", persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: mkdir _site && cp -r site/. _site/ && rm _site/README.md _site/build.mjs _site/features.mjs _site/tree.mjs _site/motion.mjs
+      # Every picture of the website and of the READMEs is taken here, from the current application
+      - name: Screenshots
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run -a -s "-screen 0 1600x1500x24" node scripts/site-shots.mjs _site/img
+      - name: Pages, from the pictures just taken
+        run: node site/build.mjs _site && rm _site/img/shots.json _site/img/en/shots.json _site/img/family.json _site/img/en/family.json
+      - name: Browser demo
+        run: |
+          npm run artifact
+          cp -r dist/artifact _site/demo && rm _site/demo/page.html _site/demo/files.json
+      - uses: actions/upload-artifact@v7
+        with: { name: site, path: _site, if-no-files-found: error }
+
+  release:
+    name: Release
+    needs: [test, installers]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v7
+        with: { repository: "${{ vars.SOURCE }}", ref: "${{ inputs.commit }}", ssh-key: "${{ secrets.SOURCE_KEY }}", persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with: { pattern: "installers-*", merge-multiple: true, path: files }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          V="v$(node -p "require('./package.json').version")"
+          if gh release view "$V" > /dev/null 2>&1; then echo "::notice::$V is already released. "; exit 0; fi
+          cd files && sha256sum Lignee-* | tee SHA256SUMS.txt
+          gh release create "$V" Lignee-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Lignée ${V#v}" --notes "**Windows**: \`Lignee-Windows-installation.exe\` (or \`Lignee-Windows-portable.exe\`, nothing to install). **Mac**: \`Lignee-macOS-arm64.dmg\` (2020 and later, Apple chip) or \`Lignee-macOS-x64.dmg\` (Intel). **Linux**: \`Lignee-Linux-amd64.deb\` or \`Lignee-Linux-x86_64.AppImage\`.
+
+          The application is not signed: Windows and macOS show a warning the first time. [How to install it (in French)](https://github.com/sejrenrad/lignee/blob/main/docs/guide-installation.md).
+
+          A newer version installs over an older one and keeps your trees, backups and settings."
+
+  website:
+    name: Put the website online
+    needs: [release, site]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: { pages: write, id-token: write }
+    environment: { name: github-pages, url: "${{ steps.pages.outputs.page_url }}" }
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: site, path: _site }
+      - uses: actions/upload-pages-artifact@v5
+      - id: pages
+        uses: actions/deploy-pages@v5
